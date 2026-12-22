@@ -48,6 +48,15 @@
 #define PLL_PREAMBLE_LAST_REG_ADDR	0x0540
 
 /*
+ * The two table entries whose value does not stay in the register: the
+ * reference manual types SOFT_RST_ALL (0x001C) and BW_UPDATE_PLL (0x0514) as
+ * self-clearing commands, so a read after the burn says nothing about the
+ * write. Every other address keeps the value the table wrote to it last.
+ */
+#define PLL_SOFT_RST_REG_ADDR		0x001C
+#define PLL_BW_UPDATE_REG_ADDR		0x0514
+
+/*
  * Page 0 register 0x1E, bit 1: HARD_RST. The Si5345/44/42 Rev D family
  * reference manual describes it as performing the same function as power
  * cycling the device, restoring every register to its default value.
@@ -460,6 +469,31 @@ static void print_pll_device_state(void)
 	printf("\n");
 }
 
+/*
+ * Returns the register table the board's hardware wants and stores its length
+ * in *num, or returns NULL for a board type that has none.
+ *
+ * Which of the two register sets a board wants is a property of its hardware,
+ * so an unknown board type leaves nothing safe to burn or to compare against.
+ */
+static const si5344_revd_register_t *pll_board_table(int *num)
+{
+	switch (siklu_get_board_type()) {
+		case SKL_BOARD_TYPE_PCB195:
+			*num = SI5344_V1_REVD_REG_CONFIG_NUM_REGS;
+			return si5344_v1_revd_registers;
+		case SKL_BOARD_TYPE_PCB213:
+		case SKL_BOARD_TYPE_PCB217:
+		case SKL_BOARD_TYPE_PCB277:
+		case SKL_BOARD_TYPE_PCB295:
+		case SKL_BOARD_TYPE_PCB295_AES:
+			*num = SI5344_V2_REVD_REG_CONFIG_NUM_REGS;
+			return si5344_v2_revd_registers;
+		default:
+			return NULL;
+	}
+}
+
 int siklu_si5344d_pll_reg_burn(void)
 {
     int i, rc = CMD_RET_SUCCESS;
@@ -469,31 +503,14 @@ int siklu_si5344d_pll_reg_burn(void)
 
 //	printf("Configure PLL. Device addr: 0x%02x\n", current_pll_addr);
 
-	const si5344_revd_register_t * si5344_revd_registers;
-	SKL_BOARD_TYPE_E board_type = siklu_get_board_type();
 	int si5344_revd_register_config_num;
+	const si5344_revd_register_t *si5344_revd_registers = pll_board_table(&si5344_revd_register_config_num);
 
-	switch (board_type) {
-		case SKL_BOARD_TYPE_PCB195:
-			si5344_revd_registers = si5344_v1_revd_registers;
-			si5344_revd_register_config_num = SI5344_V1_REVD_REG_CONFIG_NUM_REGS;
-			break;
-		case SKL_BOARD_TYPE_PCB213:
-		case SKL_BOARD_TYPE_PCB217:
-		case SKL_BOARD_TYPE_PCB277:
-		case SKL_BOARD_TYPE_PCB295:
-		case SKL_BOARD_TYPE_PCB295_AES:
-			si5344_revd_registers = si5344_v2_revd_registers;
-			si5344_revd_register_config_num = SI5344_V2_REVD_REG_CONFIG_NUM_REGS;
-			break;
-		default:
-			/*
-			 * Which of the two register sets a board wants is a property of
-			 * its hardware, so an unknown board type leaves nothing safe to
-			 * burn and the PLL keeps whatever its NVM loaded.
-			 */
-			printf("Error: Unknown board type 0x%x, skipping PLL burn\n", board_type);
-			return CMD_RET_FAILURE;
+	if (si5344_revd_registers == NULL)
+	{
+		/* The PLL keeps whatever its NVM loaded. */
+		printf("Error: Unknown board type 0x%x, skipping PLL burn\n", siklu_get_board_type());
+		return CMD_RET_FAILURE;
 	}
 
 	/*
@@ -673,6 +690,65 @@ static int do_siklu_si5344d_pll_reg_burn(cmd_tbl_t *cmdtp, int flag, int argc, c
 }
 
 
+/*
+ * Reads back every register the burn left a value in and compares it with the
+ * last value the table wrote there, skipping the self-clearing commands.
+ * Prints each register that differs and a summary line; returns
+ * CMD_RET_SUCCESS only when all of them match.
+ *
+ * A write the device acknowledged can still hold a wrong byte, which the
+ * transfer retries cannot see. A wrong byte on the read counts as a difference
+ * as well, since it comes over the same bus. A read that fails even after its
+ * retries ends the check as a failure: the bus is not carrying transfers, and
+ * going on would spend the retry budget of every remaining register.
+ *
+ * Example, at the end of a healthy burn on a V2 board:
+ *   PLL: 457 registers verified, 0 differ from the table
+ */
+static int pll_verify_burn(void)
+{
+	int num, i, j, checked = 0, differ = 0;
+	const si5344_revd_register_t *regs = pll_board_table(&num);
+
+	if (regs == NULL)
+		return CMD_RET_FAILURE;
+
+	for (i = 0 ; i < num ; i++)
+	{
+		u16 addr = regs[i].address;
+		u8 val;
+
+		if (addr == PLL_SOFT_RST_REG_ADDR || addr == PLL_BW_UPDATE_REG_ADDR)
+			continue;
+
+		for (j = i + 1 ; j < num && regs[j].address != addr ; j++)
+			;
+
+		if (j < num)
+			continue;
+
+		checked++;
+
+		if (si5344d_pll_reg_read(addr >> 8, addr & 0xFF, &val) != CMD_RET_SUCCESS)
+		{
+			differ++;
+			break;
+		}
+
+		if (val != regs[i].value)
+		{
+			printf("Error: PLL verify: page 0x%02x reg 0x%02x reads 0x%02x, the table wrote 0x%02x\n",
+					addr >> 8, addr & 0xFF, val, regs[i].value);
+			differ++;
+		}
+	}
+
+	printf("PLL: %d registers verified, %d differ from the table\n", checked, differ);
+
+	return differ ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+}
+
+
 void siklu_si5344d_get_pll_device_addr(void)
 {
 	int old_bus = i2c_get_bus_num();
@@ -707,7 +783,8 @@ void siklu_si5344d_get_pll_device_addr(void)
 
 
 /*
- * Recovery ladder, walked at boot when the device does not answer.
+ * Recovery ladder, walked at boot when the device does not answer, and its
+ * stage 3 also when a burn does not read back as written.
  *
  * Stage 1 is the retried probe of both addresses in
  * siklu_si5344d_get_pll_device_addr() above, which covers a transfer the bus
@@ -904,7 +981,7 @@ static void pll_recover_board_reset(void)
 
 	if (attempts >= PLL_RECOVERY_MAX_ATTEMPTS)
 	{
-		printf("PLL: stage 3 spent, %lu board resets left the device silent; continuing the boot with an unconfigured PLL\n",
+		printf("PLL: stage 3 spent, %lu board resets left the device unconfigured; continuing the boot\n",
 				attempts);
 		printf("PLL: clear %s in the environment to let the ladder try again\n",
 				PLL_RECOVERY_ATTEMPTS_ENV);
@@ -963,8 +1040,14 @@ void siklu_si5344d_pll_bring_up(void)
 		return;
 	}
 
-	if (siklu_si5344d_pll_reg_burn() == CMD_RET_SUCCESS)
+	if (siklu_si5344d_pll_reg_burn() != CMD_RET_SUCCESS)
+		return;
+
+	if (pll_verify_burn() == CMD_RET_SUCCESS)
 		pll_recovery_attempts_clear();
+	else
+		/* Resets the board when it can, so it usually does not return. */
+		pll_recover_board_reset();
 }
 
 
