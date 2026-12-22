@@ -103,6 +103,14 @@
 #define PLL_RECOVERY_ATTEMPTS_ENV	"pll_recovery_attempts"
 #define PLL_RECOVERY_MAX_ATTEMPTS	3
 
+/*
+ * The attempt count the last healed unit cleared: the number of board resets
+ * stage 3 took before a burn read back as written. Linux prints the
+ * environment into its boot log, so the U-Boot console is not needed to see
+ * that the ladder acted. The next heal overwrites it.
+ */
+#define PLL_RECOVERY_LAST_ENV		"pll_recovery_last"
+
 
 u8 current_pll_addr = -1;
 static int current_page = -1;
@@ -495,6 +503,74 @@ static const si5344_revd_register_t *pll_board_table(int *num)
 	}
 }
 
+/*
+ * Reads back every register the burn left a value in and compares it with the
+ * last value the table wrote there, skipping the self-clearing commands.
+ * Prints each register that differs and a summary line; returns
+ * CMD_RET_SUCCESS only when all of them match.
+ *
+ * A write the device acknowledged can still hold a wrong byte, which the
+ * transfer retries cannot see. A wrong byte on the read counts as a difference
+ * as well, since it comes over the same bus. A read that fails even after its
+ * retries ends the check as a failure: the bus is not carrying transfers, and
+ * going on would spend the retry budget of every remaining register. Running
+ * out of PLL_BURN_TIMEOUT_MS ends it as a failure too.
+ *
+ * Example, at the end of a healthy burn on a V2 board:
+ *   PLL: 457 registers verified, 0 differ from the table
+ */
+static int pll_verify_burn(void)
+{
+	int num, i, j, checked = 0, differ = 0;
+	const si5344_revd_register_t *regs = pll_board_table(&num);
+	ulong verify_start = get_timer(0);
+
+	if (regs == NULL)
+		return CMD_RET_FAILURE;
+
+	for (i = 0 ; i < num ; i++)
+	{
+		u16 addr = regs[i].address;
+		u8 val;
+
+		if (get_timer(verify_start) >= PLL_BURN_TIMEOUT_MS)
+		{
+			printf("Error: PLL verify stopped at entry %d of %d, the %d ms budget ran out\n",
+					i, num, PLL_BURN_TIMEOUT_MS);
+			differ++;
+			break;
+		}
+
+		if (addr == PLL_SOFT_RST_REG_ADDR || addr == PLL_BW_UPDATE_REG_ADDR)
+			continue;
+
+		for (j = i + 1 ; j < num && regs[j].address != addr ; j++)
+			;
+
+		if (j < num)
+			continue;
+
+		checked++;
+
+		if (si5344d_pll_reg_read(addr >> 8, addr & 0xFF, &val) != CMD_RET_SUCCESS)
+		{
+			differ++;
+			break;
+		}
+
+		if (val != regs[i].value)
+		{
+			printf("Error: PLL verify: page 0x%02x reg 0x%02x reads 0x%02x, the table wrote 0x%02x\n",
+					addr >> 8, addr & 0xFF, val, regs[i].value);
+			differ++;
+		}
+	}
+
+	printf("PLL: %d registers verified, %d differ from the table\n", checked, differ);
+
+	return differ ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+}
+
 int siklu_si5344d_pll_reg_burn(void)
 {
     int i, rc = CMD_RET_SUCCESS;
@@ -673,7 +749,7 @@ int siklu_si5344d_pll_reg_burn(void)
 
 	i2c_set_bus_num(old_bus);
 
-	return CMD_RET_SUCCESS;
+	return pll_verify_burn();
 }
 
 static int do_siklu_si5344d_pll_reg_burn(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
@@ -690,74 +766,6 @@ static int do_siklu_si5344d_pll_reg_burn(cmd_tbl_t *cmdtp, int flag, int argc, c
 	return rc;
 }
 
-
-/*
- * Reads back every register the burn left a value in and compares it with the
- * last value the table wrote there, skipping the self-clearing commands.
- * Prints each register that differs and a summary line; returns
- * CMD_RET_SUCCESS only when all of them match.
- *
- * A write the device acknowledged can still hold a wrong byte, which the
- * transfer retries cannot see. A wrong byte on the read counts as a difference
- * as well, since it comes over the same bus. A read that fails even after its
- * retries ends the check as a failure: the bus is not carrying transfers, and
- * going on would spend the retry budget of every remaining register. Running
- * out of PLL_BURN_TIMEOUT_MS ends it as a failure too.
- *
- * Example, at the end of a healthy burn on a V2 board:
- *   PLL: 457 registers verified, 0 differ from the table
- */
-static int pll_verify_burn(void)
-{
-	int num, i, j, checked = 0, differ = 0;
-	const si5344_revd_register_t *regs = pll_board_table(&num);
-	ulong verify_start = get_timer(0);
-
-	if (regs == NULL)
-		return CMD_RET_FAILURE;
-
-	for (i = 0 ; i < num ; i++)
-	{
-		u16 addr = regs[i].address;
-		u8 val;
-
-		if (get_timer(verify_start) >= PLL_BURN_TIMEOUT_MS)
-		{
-			printf("Error: PLL verify stopped at entry %d of %d, the %d ms budget ran out\n",
-					i, num, PLL_BURN_TIMEOUT_MS);
-			differ++;
-			break;
-		}
-
-		if (addr == PLL_SOFT_RST_REG_ADDR || addr == PLL_BW_UPDATE_REG_ADDR)
-			continue;
-
-		for (j = i + 1 ; j < num && regs[j].address != addr ; j++)
-			;
-
-		if (j < num)
-			continue;
-
-		checked++;
-
-		if (si5344d_pll_reg_read(addr >> 8, addr & 0xFF, &val) != CMD_RET_SUCCESS)
-		{
-			differ++;
-			break;
-		}
-
-		if (val != regs[i].value)
-		{
-			printf("Error: PLL verify: page 0x%02x reg 0x%02x reads 0x%02x, the table wrote 0x%02x\n",
-					addr >> 8, addr & 0xFF, val, regs[i].value);
-			differ++;
-		}
-	}
-
-	printf("PLL: %d registers verified, %d differ from the table\n", checked, differ);
-
-	return differ ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
-}
 
 
 void siklu_si5344d_get_pll_device_addr(void)
@@ -963,11 +971,15 @@ static void pll_recover_blind_hard_reset(void)
  */
 static void pll_recovery_attempts_clear(void)
 {
-	if (env_get(PLL_RECOVERY_ATTEMPTS_ENV) == NULL)
+	const char *stored = env_get(PLL_RECOVERY_ATTEMPTS_ENV);
+
+	if (stored == NULL)
 		return;
 
-	if (env_set(PLL_RECOVERY_ATTEMPTS_ENV, NULL) == 0 && env_save() == 0)
-		printf("PLL: cleared the recovery attempt counter\n");
+	if (env_set(PLL_RECOVERY_LAST_ENV, stored) == 0 &&
+		env_set(PLL_RECOVERY_ATTEMPTS_ENV, NULL) == 0 && env_save() == 0)
+		printf("PLL: healed after %s board resets, kept as %s; cleared the recovery attempt counter\n",
+				env_get(PLL_RECOVERY_LAST_ENV), PLL_RECOVERY_LAST_ENV);
 	else
 		printf("Warning: PLL recovery attempt counter survives in the environment; clear %s by hand\n",
 				PLL_RECOVERY_ATTEMPTS_ENV);
@@ -1053,7 +1065,7 @@ void siklu_si5344d_pll_bring_up(void)
 		return;
 	}
 
-	if (siklu_si5344d_pll_reg_burn() == CMD_RET_SUCCESS && pll_verify_burn() == CMD_RET_SUCCESS)
+	if (siklu_si5344d_pll_reg_burn() == CMD_RET_SUCCESS)
 	{
 		pll_recovery_attempts_clear();
 		return;
