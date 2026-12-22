@@ -96,9 +96,9 @@
 
 /*
  * Board resets attempted for one unconfigured PLL, counted across boots in the
- * environment. The counter is cleared by a successful burn, so a unit that
- * heals never carries its history forward, and the ladder stops rather than
- * looping when the resets do not help.
+ * environment. The counter is cleared by a burn that reads back as written,
+ * so a unit that heals never carries its history forward, and the ladder
+ * stops rather than looping when the resets do not help.
  */
 #define PLL_RECOVERY_ATTEMPTS_ENV	"pll_recovery_attempts"
 #define PLL_RECOVERY_MAX_ATTEMPTS	3
@@ -167,7 +167,8 @@ static int pll_probe_addr(u8 addr)
  * The bound exists because the per-transfer retry budget above has no view of
  * the total - 462 entries that each succeed on their fifteenth attempt are 462
  * successful writes, so nothing in the loop would stop them, and they would
- * hold the boot for over two minutes.
+ * hold the boot for over two minutes. The read-back check after the burn
+ * takes the same bound, on its own clock, for the same reason.
  */
 #define PLL_BURN_TIMEOUT_MS		10000
 
@@ -700,7 +701,8 @@ static int do_siklu_si5344d_pll_reg_burn(cmd_tbl_t *cmdtp, int flag, int argc, c
  * transfer retries cannot see. A wrong byte on the read counts as a difference
  * as well, since it comes over the same bus. A read that fails even after its
  * retries ends the check as a failure: the bus is not carrying transfers, and
- * going on would spend the retry budget of every remaining register.
+ * going on would spend the retry budget of every remaining register. Running
+ * out of PLL_BURN_TIMEOUT_MS ends it as a failure too.
  *
  * Example, at the end of a healthy burn on a V2 board:
  *   PLL: 457 registers verified, 0 differ from the table
@@ -709,6 +711,7 @@ static int pll_verify_burn(void)
 {
 	int num, i, j, checked = 0, differ = 0;
 	const si5344_revd_register_t *regs = pll_board_table(&num);
+	ulong verify_start = get_timer(0);
 
 	if (regs == NULL)
 		return CMD_RET_FAILURE;
@@ -717,6 +720,14 @@ static int pll_verify_burn(void)
 	{
 		u16 addr = regs[i].address;
 		u8 val;
+
+		if (get_timer(verify_start) >= PLL_BURN_TIMEOUT_MS)
+		{
+			printf("Error: PLL verify stopped at entry %d of %d, the %d ms budget ran out\n",
+					i, num, PLL_BURN_TIMEOUT_MS);
+			differ++;
+			break;
+		}
 
 		if (addr == PLL_SOFT_RST_REG_ADDR || addr == PLL_BW_UPDATE_REG_ADDR)
 			continue;
@@ -783,14 +794,14 @@ void siklu_si5344d_get_pll_device_addr(void)
 
 
 /*
- * Recovery ladder, walked at boot when the device does not answer, and its
- * stage 3 also when a burn does not read back as written.
+ * Recovery ladder, walked at boot when the device does not answer.
  *
  * Stage 1 is the retried probe of both addresses in
  * siklu_si5344d_get_pll_device_addr() above, which covers a transfer the bus
  * refused once. Stages 2 and 3 below cover a device that is not answering at
- * all. Each stage prints what failed, what it is about to do and how it ended,
- * so that a field log shows which stage healed the unit.
+ * all; stage 3 also covers a burn that stops on a bus error or does not read
+ * back as written. Each stage prints what failed, what it is about to do and
+ * how it ended, so that a field log shows which stage healed the unit.
  */
 
 /*
@@ -981,7 +992,7 @@ static void pll_recover_board_reset(void)
 
 	if (attempts >= PLL_RECOVERY_MAX_ATTEMPTS)
 	{
-		printf("PLL: stage 3 spent, %lu board resets left the device unconfigured; continuing the boot\n",
+		printf("PLL: stage 3 spent, %lu board resets in a row left the PLL silent or unconfigured; continuing the boot\n",
 				attempts);
 		printf("PLL: clear %s in the environment to let the ladder try again\n",
 				PLL_RECOVERY_ATTEMPTS_ENV);
@@ -1028,6 +1039,8 @@ static void pll_recover_board_reset(void)
  */
 void siklu_si5344d_pll_bring_up(void)
 {
+	int num;
+
 	siklu_si5344d_get_pll_device_addr();
 
 	if (!pll_addr_is_known())
@@ -1040,14 +1053,21 @@ void siklu_si5344d_pll_bring_up(void)
 		return;
 	}
 
-	if (siklu_si5344d_pll_reg_burn() != CMD_RET_SUCCESS)
+	if (siklu_si5344d_pll_reg_burn() == CMD_RET_SUCCESS && pll_verify_burn() == CMD_RET_SUCCESS)
+	{
+		pll_recovery_attempts_clear();
+		return;
+	}
+
+	/*
+	 * A board type without a register table fails the burn before any write,
+	 * and a board reset does not change the board type.
+	 */
+	if (pll_board_table(&num) == NULL)
 		return;
 
-	if (pll_verify_burn() == CMD_RET_SUCCESS)
-		pll_recovery_attempts_clear();
-	else
-		/* Resets the board when it can, so it usually does not return. */
-		pll_recover_board_reset();
+	/* Resets the board when it can, so it usually does not return. */
+	pll_recover_board_reset();
 }
 
 
