@@ -96,20 +96,25 @@
 
 /*
  * Board resets attempted for one unconfigured PLL, counted across boots in the
- * environment. The counter is cleared by a burn that reads back as written,
- * so a unit that heals never carries its history forward, and the ladder
- * stops rather than looping when the resets do not help.
+ * environment: 1 to PLL_RECOVERY_MAX_ATTEMPTS while stage 3 is trying, and
+ * PLL_RECOVERY_SPENT once the last of those resets did not help and the boot
+ * went on with the PLL unconfigured. The counter is cleared by a burn that
+ * reads back as written, so a unit that heals never carries its history
+ * forward, and the ladder stops rather than looping when the resets do not
+ * help.
  */
 #define PLL_RECOVERY_ATTEMPTS_ENV	"pll_recovery_attempts"
 #define PLL_RECOVERY_MAX_ATTEMPTS	3
+#define PLL_RECOVERY_SPENT		(PLL_RECOVERY_MAX_ATTEMPTS + 1)
 
 /*
- * The attempt count the last healed unit cleared: the number of board resets
- * stage 3 took before a burn read back as written. Linux prints the
- * environment into its boot log, so the U-Boot console is not needed to see
- * that the ladder acted. The next heal overwrites it.
+ * What the counter held when the last burn that read back as written cleared
+ * it: "1" to "3" when the board reset with that number healed the PLL, "spent"
+ * when stage 3 had given up and the unit ran at least one boot with the PLL
+ * unconfigured before a later burn succeeded. The next heal overwrites it.
  */
 #define PLL_RECOVERY_LAST_ENV		"pll_recovery_last"
+#define PLL_RECOVERY_LAST_SPENT		"spent"
 
 
 u8 current_pll_addr = -1;
@@ -966,23 +971,52 @@ static void pll_recover_blind_hard_reset(void)
 }
 
 /*
- * Clears the board-reset counter. Touches the environment only when a counter
- * is actually stored, so a healthy boot never writes flash.
+ * Records and clears the board-reset counter after a burn that read back as
+ * written. Returns at once when no counter is stored. Otherwise sets
+ * PLL_RECOVERY_LAST_ENV to "spent" when the counter holds PLL_RECOVERY_SPENT
+ * or more and to the counter as it reads otherwise, deletes the counter and
+ * saves the environment. The counter is deleted even when the record cannot
+ * be set, so a lost record never costs the next fault a reset.
+ *
+ * Example, on the boot after the second reset healed the PLL:
+ *   PLL: healed after 2 board resets, kept as pll_recovery_last=2; cleared the recovery attempt counter
  */
 static void pll_recovery_attempts_clear(void)
 {
 	const char *stored = env_get(PLL_RECOVERY_ATTEMPTS_ENV);
+	char last[16];
+	int spent, recorded;
 
 	if (stored == NULL)
 		return;
 
-	if (env_set(PLL_RECOVERY_LAST_ENV, stored) == 0 &&
-		env_set(PLL_RECOVERY_ATTEMPTS_ENV, NULL) == 0 && env_save() == 0)
-		printf("PLL: healed after %s board resets, kept as %s; cleared the recovery attempt counter\n",
-				env_get(PLL_RECOVERY_LAST_ENV), PLL_RECOVERY_LAST_ENV);
-	else
-		printf("Warning: PLL recovery attempt counter survives in the environment; clear %s by hand\n",
+	spent = simple_strtoul(stored, NULL, 10) >= PLL_RECOVERY_SPENT;
+	strlcpy(last, spent ? PLL_RECOVERY_LAST_SPENT : stored, sizeof(last));
+
+	recorded = env_set(PLL_RECOVERY_LAST_ENV, last) == 0;
+	if (!recorded)
+		printf("Warning: PLL: %s=%s could not be set\n", PLL_RECOVERY_LAST_ENV, last);
+
+	if (env_set(PLL_RECOVERY_ATTEMPTS_ENV, NULL) != 0)
+	{
+		printf("Warning: PLL: %s could not be deleted, the next fault gets fewer board resets\n",
 				PLL_RECOVERY_ATTEMPTS_ENV);
+		return;
+	}
+
+	if (env_save() != 0)
+	{
+		printf("Warning: PLL: the environment could not be saved; %s stays on flash until the next save\n",
+				PLL_RECOVERY_ATTEMPTS_ENV);
+		return;
+	}
+
+	if (spent)
+		printf("PLL: the burn reads back as written again after stage 3 was spent%s%s; cleared the recovery attempt counter\n",
+				recorded ? ", kept as " PLL_RECOVERY_LAST_ENV "=" : "", recorded ? last : "");
+	else
+		printf("PLL: healed after %s board resets%s%s; cleared the recovery attempt counter\n",
+				last, recorded ? ", kept as " PLL_RECOVERY_LAST_ENV "=" : "", recorded ? last : "");
 }
 
 /*
@@ -1004,10 +1038,18 @@ static void pll_recover_board_reset(void)
 
 	if (attempts >= PLL_RECOVERY_MAX_ATTEMPTS)
 	{
-		printf("PLL: stage 3 spent, %lu board resets in a row left the PLL silent or unconfigured; continuing the boot\n",
-				attempts);
+		printf("PLL: stage 3 spent, %d board resets in a row left the PLL silent or unconfigured; continuing the boot\n",
+				PLL_RECOVERY_MAX_ATTEMPTS);
 		printf("PLL: clear %s in the environment to let the ladder try again\n",
 				PLL_RECOVERY_ATTEMPTS_ENV);
+
+		/*
+		 * Marks the counter once, so the burn that later reads back as
+		 * written records "spent" rather than the number of the last reset.
+		 */
+		if (attempts == PLL_RECOVERY_MAX_ATTEMPTS &&
+			(env_set_ulong(PLL_RECOVERY_ATTEMPTS_ENV, PLL_RECOVERY_SPENT) != 0 || env_save() != 0))
+			printf("Warning: PLL: %s could not be marked spent\n", PLL_RECOVERY_ATTEMPTS_ENV);
 		return;
 	}
 
