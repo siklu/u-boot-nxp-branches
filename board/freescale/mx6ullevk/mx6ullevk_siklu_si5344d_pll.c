@@ -48,6 +48,15 @@
 #define PLL_PREAMBLE_LAST_REG_ADDR	0x0540
 
 /*
+ * The two table entries whose value does not stay in the register: the
+ * reference manual types SOFT_RST_ALL (0x001C) and BW_UPDATE_PLL (0x0514) as
+ * self-clearing commands, so a read after the burn says nothing about the
+ * write. Every other address keeps the value the table wrote to it last.
+ */
+#define PLL_SOFT_RST_REG_ADDR		0x001C
+#define PLL_BW_UPDATE_REG_ADDR		0x0514
+
+/*
  * Page 0 register 0x1E, bit 1: HARD_RST. The Si5345/44/42 Rev D family
  * reference manual describes it as performing the same function as power
  * cycling the device, restoring every register to its default value.
@@ -87,12 +96,25 @@
 
 /*
  * Board resets attempted for one unconfigured PLL, counted across boots in the
- * environment. The counter is cleared by a successful burn, so a unit that
- * heals never carries its history forward, and the ladder stops rather than
- * looping when the resets do not help.
+ * environment: 1 to PLL_RECOVERY_MAX_ATTEMPTS while stage 3 is trying, and
+ * PLL_RECOVERY_SPENT once the last of those resets did not help and the boot
+ * went on with the PLL unconfigured. The counter is cleared by a burn that
+ * reads back as written, so a unit that heals never carries its history
+ * forward, and the ladder stops rather than looping when the resets do not
+ * help.
  */
 #define PLL_RECOVERY_ATTEMPTS_ENV	"pll_recovery_attempts"
 #define PLL_RECOVERY_MAX_ATTEMPTS	3
+#define PLL_RECOVERY_SPENT		(PLL_RECOVERY_MAX_ATTEMPTS + 1)
+
+/*
+ * What the counter held when the last burn that read back as written cleared
+ * it: "1" to "3" when the board reset with that number healed the PLL, "spent"
+ * when stage 3 had given up and the unit ran at least one boot with the PLL
+ * unconfigured before a later burn succeeded. The next heal overwrites it.
+ */
+#define PLL_RECOVERY_LAST_ENV		"pll_recovery_last"
+#define PLL_RECOVERY_LAST_SPENT		"spent"
 
 
 u8 current_pll_addr = -1;
@@ -158,7 +180,8 @@ static int pll_probe_addr(u8 addr)
  * The bound exists because the per-transfer retry budget above has no view of
  * the total - 462 entries that each succeed on their fifteenth attempt are 462
  * successful writes, so nothing in the loop would stop them, and they would
- * hold the boot for over two minutes.
+ * hold the boot for over two minutes. The read-back check after the burn
+ * takes the same bound, on its own clock, for the same reason.
  */
 #define PLL_BURN_TIMEOUT_MS		10000
 
@@ -460,6 +483,99 @@ static void print_pll_device_state(void)
 	printf("\n");
 }
 
+/*
+ * Returns the register table the board's hardware wants and stores its length
+ * in *num, or returns NULL for a board type that has none.
+ *
+ * Which of the two register sets a board wants is a property of its hardware,
+ * so an unknown board type leaves nothing safe to burn or to compare against.
+ */
+static const si5344_revd_register_t *pll_board_table(int *num)
+{
+	switch (siklu_get_board_type()) {
+		case SKL_BOARD_TYPE_PCB195:
+			*num = SI5344_V1_REVD_REG_CONFIG_NUM_REGS;
+			return si5344_v1_revd_registers;
+		case SKL_BOARD_TYPE_PCB213:
+		case SKL_BOARD_TYPE_PCB217:
+		case SKL_BOARD_TYPE_PCB277:
+		case SKL_BOARD_TYPE_PCB295:
+		case SKL_BOARD_TYPE_PCB295_AES:
+			*num = SI5344_V2_REVD_REG_CONFIG_NUM_REGS;
+			return si5344_v2_revd_registers;
+		default:
+			return NULL;
+	}
+}
+
+/*
+ * Reads back every register the burn left a value in and compares it with the
+ * last value the table wrote there, skipping the self-clearing commands.
+ * Prints each register that differs and a summary line; returns
+ * CMD_RET_SUCCESS only when all of them match.
+ *
+ * A write the device acknowledged can still hold a wrong byte, which the
+ * transfer retries cannot see. A wrong byte on the read counts as a difference
+ * as well, since it comes over the same bus. A read that fails even after its
+ * retries ends the check as a failure: the bus is not carrying transfers, and
+ * going on would spend the retry budget of every remaining register. Running
+ * out of PLL_BURN_TIMEOUT_MS ends it as a failure too.
+ *
+ * Example, at the end of a healthy burn on a V2 board:
+ *   PLL: 457 registers verified, 0 differ from the table
+ */
+static int pll_verify_burn(void)
+{
+	int num, i, j, checked = 0, differ = 0;
+	const si5344_revd_register_t *regs = pll_board_table(&num);
+	ulong verify_start = get_timer(0);
+
+	if (regs == NULL)
+		return CMD_RET_FAILURE;
+
+	for (i = 0 ; i < num ; i++)
+	{
+		u16 addr = regs[i].address;
+		u8 val;
+
+		if (get_timer(verify_start) >= PLL_BURN_TIMEOUT_MS)
+		{
+			printf("Error: PLL verify stopped at entry %d of %d, the %d ms budget ran out\n",
+					i, num, PLL_BURN_TIMEOUT_MS);
+			differ++;
+			break;
+		}
+
+		if (addr == PLL_SOFT_RST_REG_ADDR || addr == PLL_BW_UPDATE_REG_ADDR)
+			continue;
+
+		for (j = i + 1 ; j < num && regs[j].address != addr ; j++)
+			;
+
+		if (j < num)
+			continue;
+
+		checked++;
+
+		if (si5344d_pll_reg_read(addr >> 8, addr & 0xFF, &val) != CMD_RET_SUCCESS)
+		{
+			differ++;
+			break;
+		}
+
+		if (val != regs[i].value)
+		{
+			printf("Error: PLL verify: page 0x%02x reg 0x%02x reads 0x%02x, the table wrote 0x%02x\n",
+					addr >> 8, addr & 0xFF, val, regs[i].value);
+			differ++;
+		}
+	}
+
+	printf("PLL: %d registers verified, %d differ from the table\n", checked, differ);
+
+	return differ ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+}
+
 int siklu_si5344d_pll_reg_burn(void)
 {
     int i, rc = CMD_RET_SUCCESS;
@@ -469,31 +585,14 @@ int siklu_si5344d_pll_reg_burn(void)
 
 //	printf("Configure PLL. Device addr: 0x%02x\n", current_pll_addr);
 
-	const si5344_revd_register_t * si5344_revd_registers;
-	SKL_BOARD_TYPE_E board_type = siklu_get_board_type();
 	int si5344_revd_register_config_num;
+	const si5344_revd_register_t *si5344_revd_registers = pll_board_table(&si5344_revd_register_config_num);
 
-	switch (board_type) {
-		case SKL_BOARD_TYPE_PCB195:
-			si5344_revd_registers = si5344_v1_revd_registers;
-			si5344_revd_register_config_num = SI5344_V1_REVD_REG_CONFIG_NUM_REGS;
-			break;
-		case SKL_BOARD_TYPE_PCB213:
-		case SKL_BOARD_TYPE_PCB217:
-		case SKL_BOARD_TYPE_PCB277:
-		case SKL_BOARD_TYPE_PCB295:
-		case SKL_BOARD_TYPE_PCB295_AES:
-			si5344_revd_registers = si5344_v2_revd_registers;
-			si5344_revd_register_config_num = SI5344_V2_REVD_REG_CONFIG_NUM_REGS;
-			break;
-		default:
-			/*
-			 * Which of the two register sets a board wants is a property of
-			 * its hardware, so an unknown board type leaves nothing safe to
-			 * burn and the PLL keeps whatever its NVM loaded.
-			 */
-			printf("Error: Unknown board type 0x%x, skipping PLL burn\n", board_type);
-			return CMD_RET_FAILURE;
+	if (si5344_revd_registers == NULL)
+	{
+		/* The PLL keeps whatever its NVM loaded. */
+		printf("Error: Unknown board type 0x%x, skipping PLL burn\n", siklu_get_board_type());
+		return CMD_RET_FAILURE;
 	}
 
 	/*
@@ -655,7 +754,7 @@ int siklu_si5344d_pll_reg_burn(void)
 
 	i2c_set_bus_num(old_bus);
 
-	return CMD_RET_SUCCESS;
+	return pll_verify_burn();
 }
 
 static int do_siklu_si5344d_pll_reg_burn(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
@@ -671,6 +770,7 @@ static int do_siklu_si5344d_pll_reg_burn(cmd_tbl_t *cmdtp, int flag, int argc, c
 
 	return rc;
 }
+
 
 
 void siklu_si5344d_get_pll_device_addr(void)
@@ -712,8 +812,9 @@ void siklu_si5344d_get_pll_device_addr(void)
  * Stage 1 is the retried probe of both addresses in
  * siklu_si5344d_get_pll_device_addr() above, which covers a transfer the bus
  * refused once. Stages 2 and 3 below cover a device that is not answering at
- * all. Each stage prints what failed, what it is about to do and how it ended,
- * so that a field log shows which stage healed the unit.
+ * all; stage 3 also covers a burn that stops on a bus error or does not read
+ * back as written. Each stage prints what failed, what it is about to do and
+ * how it ended, so that a field log shows which stage healed the unit.
  */
 
 /*
@@ -870,19 +971,52 @@ static void pll_recover_blind_hard_reset(void)
 }
 
 /*
- * Clears the board-reset counter. Touches the environment only when a counter
- * is actually stored, so a healthy boot never writes flash.
+ * Records and clears the board-reset counter after a burn that read back as
+ * written. Returns at once when no counter is stored. Otherwise sets
+ * PLL_RECOVERY_LAST_ENV to "spent" when the counter holds PLL_RECOVERY_SPENT
+ * or more and to the counter as it reads otherwise, deletes the counter and
+ * saves the environment. The counter is deleted even when the record cannot
+ * be set, so a lost record never costs the next fault a reset.
+ *
+ * Example, on the boot after the second reset healed the PLL:
+ *   PLL: healed after 2 board resets, kept as pll_recovery_last=2; cleared the recovery attempt counter
  */
 static void pll_recovery_attempts_clear(void)
 {
-	if (env_get(PLL_RECOVERY_ATTEMPTS_ENV) == NULL)
+	const char *stored = env_get(PLL_RECOVERY_ATTEMPTS_ENV);
+	char last[16];
+	int spent, recorded;
+
+	if (stored == NULL)
 		return;
 
-	if (env_set(PLL_RECOVERY_ATTEMPTS_ENV, NULL) == 0 && env_save() == 0)
-		printf("PLL: cleared the recovery attempt counter\n");
-	else
-		printf("Warning: PLL recovery attempt counter survives in the environment; clear %s by hand\n",
+	spent = simple_strtoul(stored, NULL, 10) >= PLL_RECOVERY_SPENT;
+	strlcpy(last, spent ? PLL_RECOVERY_LAST_SPENT : stored, sizeof(last));
+
+	recorded = env_set(PLL_RECOVERY_LAST_ENV, last) == 0;
+	if (!recorded)
+		printf("Warning: PLL: %s=%s could not be set\n", PLL_RECOVERY_LAST_ENV, last);
+
+	if (env_set(PLL_RECOVERY_ATTEMPTS_ENV, NULL) != 0)
+	{
+		printf("Warning: PLL: %s could not be deleted, the next fault gets fewer board resets\n",
 				PLL_RECOVERY_ATTEMPTS_ENV);
+		return;
+	}
+
+	if (env_save() != 0)
+	{
+		printf("Warning: PLL: the environment could not be saved; %s stays on flash until the next save\n",
+				PLL_RECOVERY_ATTEMPTS_ENV);
+		return;
+	}
+
+	if (spent)
+		printf("PLL: the burn reads back as written again after stage 3 was spent%s%s; cleared the recovery attempt counter\n",
+				recorded ? ", kept as " PLL_RECOVERY_LAST_ENV "=" : "", recorded ? last : "");
+	else
+		printf("PLL: healed after %s board resets%s%s; cleared the recovery attempt counter\n",
+				last, recorded ? ", kept as " PLL_RECOVERY_LAST_ENV "=" : "", recorded ? last : "");
 }
 
 /*
@@ -904,10 +1038,18 @@ static void pll_recover_board_reset(void)
 
 	if (attempts >= PLL_RECOVERY_MAX_ATTEMPTS)
 	{
-		printf("PLL: stage 3 spent, %lu board resets left the device silent; continuing the boot with an unconfigured PLL\n",
-				attempts);
+		printf("PLL: stage 3 spent, %d board resets in a row left the PLL silent or unconfigured; continuing the boot\n",
+				PLL_RECOVERY_MAX_ATTEMPTS);
 		printf("PLL: clear %s in the environment to let the ladder try again\n",
 				PLL_RECOVERY_ATTEMPTS_ENV);
+
+		/*
+		 * Marks the counter once, so the burn that later reads back as
+		 * written records "spent" rather than the number of the last reset.
+		 */
+		if (attempts == PLL_RECOVERY_MAX_ATTEMPTS &&
+			(env_set_ulong(PLL_RECOVERY_ATTEMPTS_ENV, PLL_RECOVERY_SPENT) != 0 || env_save() != 0))
+			printf("Warning: PLL: %s could not be marked spent\n", PLL_RECOVERY_ATTEMPTS_ENV);
 		return;
 	}
 
@@ -951,6 +1093,8 @@ static void pll_recover_board_reset(void)
  */
 void siklu_si5344d_pll_bring_up(void)
 {
+	int num;
+
 	siklu_si5344d_get_pll_device_addr();
 
 	if (!pll_addr_is_known())
@@ -964,7 +1108,20 @@ void siklu_si5344d_pll_bring_up(void)
 	}
 
 	if (siklu_si5344d_pll_reg_burn() == CMD_RET_SUCCESS)
+	{
 		pll_recovery_attempts_clear();
+		return;
+	}
+
+	/*
+	 * A board type without a register table fails the burn before any write,
+	 * and a board reset does not change the board type.
+	 */
+	if (pll_board_table(&num) == NULL)
+		return;
+
+	/* Resets the board when it can, so it usually does not return. */
+	pll_recover_board_reset();
 }
 
 
