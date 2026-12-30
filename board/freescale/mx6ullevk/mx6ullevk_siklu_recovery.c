@@ -21,11 +21,11 @@
  * unit that heals never carries its history forward, and the ladder stops
  * rather than looping when the resets do not help.
  */
-#define RECOVERY_MAX_ATTEMPTS	3
-#define RECOVERY_SPENT		(RECOVERY_MAX_ATTEMPTS + 1)
+#define RECOVERY_MAX_ATTEMPTS  3
+#define RECOVERY_SPENT         (RECOVERY_MAX_ATTEMPTS + 1)
 
 /* What last_env gets when stage 3 had given up before the device worked again. */
-#define RECOVERY_LAST_SPENT	"spent"
+#define RECOVERY_LAST_SPENT    "spent"
 
 int siklu_recovery_attempts(const struct siklu_recovery *r)
 {

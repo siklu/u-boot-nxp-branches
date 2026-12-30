@@ -20,17 +20,17 @@
 #include "siklu_def.h"
 #include "siklu_api.h"
 
-#define RTC_CONTROL1			0x00
-#define RTC_CONTROL1_SW_RESET		0x58
+#define RTC_CONTROL1                0x00
+#define RTC_CONTROL1_SW_RESET       0x58
 
-#define RTC_CONTROL3			0x02
-#define RTC_CONTROL3_NO_DETECTION	0x80	/* battery low detection off */
-#define RTC_CONTROL3_NO_SWITCHOVER	0x40	/* battery switch-over off */
-#define RTC_CONTROL3_PM_MASK		0xe0
-#define RTC_CONTROL3_LOW		0x04	/* battery low, read-only */
+#define RTC_CONTROL3                0x02
+#define RTC_CONTROL3_NO_DETECTION   0x80  /* battery low detection off */
+#define RTC_CONTROL3_NO_SWITCHOVER  0x40  /* battery switch-over off */
+#define RTC_CONTROL3_PM_MASK        0xe0
+#define RTC_CONTROL3_LOW            0x04  /* battery low, read-only */
 
-#define RTC_CLKOUT			0x0f
-#define RTC_CLKOUT_OFF			0x38	/* CLKOUT off, timers off */
+#define RTC_CLKOUT                  0x0f
+#define RTC_CLKOUT_OFF              0x38  /* CLKOUT off, timers off */
 
 /*
  * NXP gives 200 ms to 2 s for the crystal to start after power-on. A healthy
@@ -38,26 +38,26 @@
  * part silent too early would cost a healthy one its time: the software reset
  * sets the flag that marks the time as invalid.
  */
-#define RTC_ANSWER_TIMEOUT_MS		2000
-#define RTC_POLL_US			20000
+#define RTC_ANSWER_TIMEOUT_MS       2000
+#define RTC_POLL_US                 20000
 
-#define RTC_BLIND_RESETS		3
-#define RTC_BLIND_RESET_SETTLE_MS	100
-#define RTC_BLIND_RESET_ANSWER_MS	200
+#define RTC_BLIND_RESETS            3
+#define RTC_BLIND_RESET_SETTLE_MS   100
+#define RTC_BLIND_RESET_ANSWER_MS   200
 
 /* Budget for one read of the low flag; the bus rejects transfers transiently. */
-#define RTC_READ_TIMEOUT_MS		200
+#define RTC_READ_TIMEOUT_MS         200
 
 /*
  * How long to watch the low flag after detection was turned on. The datasheet
  * names no time. A depleted battery showed it within 0.3 s; the Linux driver
  * turns the switch-over off later if the flag comes later than this.
  */
-#define RTC_LOW_WATCH_MS		1000
+#define RTC_LOW_WATCH_MS            1000
 
 /* What rtc_watch_low() returns when the flag did not show. */
-#define RTC_LOW_CLEAR			(-1)
-#define RTC_LOW_UNKNOWN			(-2)	/* the RTC could not be read */
+#define RTC_LOW_CLEAR               (-1)
+#define RTC_LOW_UNKNOWN             (-2)  /* the RTC could not be read */
 
 static const struct siklu_recovery rtc_recovery = {
 	.name = "RTC",
@@ -143,6 +143,12 @@ static int rtc_blind_resets(u8 *control3)
 /*
  * Sets the switch-over with battery low detection on. Writes only a register
  * that holds something else.
+ *
+ * "On" is the standard mode: the part goes to the battery when VDD is below
+ * both VBAT and 2.5 V. The direct switching mode (bit 5) compares VDD with VBAT
+ * only, so an overcharged battery (above 3.5 V, seen in 2018) would take over
+ * from a live supply, and the part does not answer on i2c while it runs from
+ * the battery.
  */
 static int rtc_set_switchover(int on)
 {
