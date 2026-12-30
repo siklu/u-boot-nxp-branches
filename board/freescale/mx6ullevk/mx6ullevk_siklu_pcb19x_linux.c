@@ -489,6 +489,8 @@ static int run_linux_code(int is_system_in_bist) {
 			_VER_BUILD, U_BOOT_SVNVERSION_STR, U_BOOT_DATE);
 #endif
 
+	i += sprintf(buf + i, "%s ", siklu_rtc_boot_arg());
+
 	//
 	if (skl_additional_kernel_cmd) //   siklu_remarkM41
 	{

@@ -280,7 +280,10 @@ int board_late_init(void)	/* NOT SPL */
 	env_set("ubifs_default_version", UBIFS_DEFAULT_VERSION);
 #endif
 
+	/* The RTC shares i2c-0 with the PLL, and a silent RTC spoils the burn. */
+	siklu_rtc_bring_up();
 	siklu_primary_si5344d_pll_init();
+	siklu_rtc_decide_switchover();
 
 #ifdef CONFIG_SIKLU_BOARD
 	rc = siklu_board_late_init_hw();
