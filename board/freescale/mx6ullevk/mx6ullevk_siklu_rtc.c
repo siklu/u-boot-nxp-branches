@@ -45,19 +45,20 @@
 #define RTC_BLIND_RESET_SETTLE_MS   100
 #define RTC_BLIND_RESET_ANSWER_MS   200
 
-/* Budget for one read of the low flag; the bus rejects transfers transiently. */
-#define RTC_READ_TIMEOUT_MS         200
+/* Budget for one register access; the bus rejects transfers transiently. */
+#define RTC_ACCESS_TIMEOUT_MS       200
 
 /*
  * How long to watch the low flag after detection was turned on. The datasheet
- * names no time. A depleted battery showed it within 0.3 s; the Linux driver
- * turns the switch-over off later if the flag comes later than this.
+ * names no time. A depleted battery showed it within 0.3 s. If the flag comes
+ * later than this, the Linux driver of EH-769 turns the switch-over off; an
+ * older one turns it on at every boot, for any battery.
  */
 #define RTC_LOW_WATCH_MS            1000
 
 /* What rtc_watch_low() returns when the flag did not show. */
 #define RTC_LOW_CLEAR               (-1)
-#define RTC_LOW_UNKNOWN             (-2)  /* the RTC could not be read */
+#define RTC_LOW_UNKNOWN             (-2)  /* not readable, or detection is off */
 
 static const struct siklu_recovery rtc_recovery = {
 	.name = "RTC",
@@ -71,7 +72,7 @@ static int rtc_answers;
 static int rtc_low;
 
 /* What siklu_rtc_boot_arg() hands to Linux. */
-static char rtc_boot_arg[80] = "";
+static char rtc_boot_arg[96] = "";
 
 static int rtc_read(u8 reg, u8 *val)
 {
@@ -114,27 +115,29 @@ static int rtc_wait_for_answer(ulong timeout_ms, u8 *control3)
 /*
  * Sends the software reset without waiting for an acknowledge, for a part that
  * hears the bus and cannot answer. Returns the number of the attempt after
- * which the RTC answered, or 0 when it stayed silent.
+ * which the RTC answered, or 0 when it stayed silent. *rc is the result of the
+ * last attempt: other than 0 the reset did not go out, and an RTC that answers
+ * then was helped by the freed bus.
  */
-static int rtc_blind_resets(u8 *control3)
+static int rtc_blind_resets(u8 *control3, int *rc)
 {
 	const u8 reset = RTC_CONTROL1_SW_RESET;
-	int attempt, rc;
+	int attempt;
 
 	for (attempt = 1 ; attempt <= RTC_BLIND_RESETS ; attempt++)
 	{
-		rc = i2c_write_blind(CONFIG_SYS_RTC_BUS_NUM, CONFIG_SYS_I2C_RTC_ADDR,
+		*rc = i2c_write_blind(CONFIG_SYS_RTC_BUS_NUM, CONFIG_SYS_I2C_RTC_ADDR,
 				RTC_CONTROL1, 1, &reset, 1);
 		mdelay(RTC_BLIND_RESET_SETTLE_MS);
 		siklu_i2c0_force_idle();
 
 		if (rtc_wait_for_answer(RTC_BLIND_RESET_ANSWER_MS, control3) == 0)
 		{
-			printf("RTC: stage 2 succeeded, the RTC answers after blind software reset %d\n", attempt);
+			printf("RTC: stage 2 succeeded, the RTC answers after blind software reset %d, rc %d\n", attempt, *rc);
 			return attempt;
 		}
 
-		printf("RTC: stage 2, blind software reset %d sent, rc %d, no answer\n", attempt, rc);
+		printf("RTC: stage 2, blind software reset %d, rc %d, no answer\n", attempt, *rc);
 	}
 
 	return 0;
@@ -153,20 +156,25 @@ static int rtc_blind_resets(u8 *control3)
 static int rtc_set_switchover(int on)
 {
 	const u8 pm = on ? 0 : RTC_CONTROL3_NO_SWITCHOVER;
+	ulong start = get_timer(0);
 	u8 control3;
 
-	if (rtc_read(RTC_CONTROL3, &control3) != 0)
-		return -1;
-
-	if ((control3 & RTC_CONTROL3_PM_MASK) == pm)
-		return 0;
-
-	return rtc_write(RTC_CONTROL3, (control3 & ~RTC_CONTROL3_PM_MASK) | pm);
+	for (;;)
+	{
+		if (rtc_read(RTC_CONTROL3, &control3) == 0 &&
+			((control3 & RTC_CONTROL3_PM_MASK) == pm ||
+			rtc_write(RTC_CONTROL3, (control3 & ~RTC_CONTROL3_PM_MASK) | pm) == 0))
+			return 0;
+		if (get_timer(start) >= RTC_ACCESS_TIMEOUT_MS)
+			return -1;
+		udelay(RTC_POLL_US);
+	}
 }
 
 /*
  * Returns the time in ms after which the low flag showed, RTC_LOW_CLEAR when it
- * stayed clear, or RTC_LOW_UNKNOWN when a read failed.
+ * stayed clear, or RTC_LOW_UNKNOWN when a read failed. The flag stays clear for
+ * any battery while detection is off, so that is unknown too.
  */
 static int rtc_watch_low(ulong timeout_ms)
 {
@@ -175,10 +183,12 @@ static int rtc_watch_low(ulong timeout_ms)
 
 	for (;;)
 	{
-		if (rtc_wait_for_answer(RTC_READ_TIMEOUT_MS, &control3) != 0)
+		if (rtc_wait_for_answer(RTC_ACCESS_TIMEOUT_MS, &control3) != 0)
 			return RTC_LOW_UNKNOWN;
 		if (control3 & RTC_CONTROL3_LOW)
 			return get_timer(start);
+		if (control3 & RTC_CONTROL3_NO_DETECTION)
+			return RTC_LOW_UNKNOWN;
 		if (get_timer(start) >= timeout_ms)
 			return RTC_LOW_CLEAR;
 		udelay(RTC_POLL_US);
@@ -192,13 +202,13 @@ static int rtc_watch_low(ulong timeout_ms)
  * boot running.
  *
  * Then turns CLKOUT off, which nothing on the board uses and which drains the
- * battery, and starts to watch the battery. A battery that reads low loses the
- * switch-over at once, so a board reset by the PLL recovery finds it off.
+ * battery, and starts to watch the battery. A battery that reads low here loses
+ * the switch-over at once, before a board reset by the PLL recovery.
  */
 void siklu_rtc_bring_up(void)
 {
-	const int resets = siklu_recovery_attempts(&rtc_recovery);
-	int blind = 0, low_ms, switchover;
+	const int resets = siklu_recovery_resets(&rtc_recovery);
+	int blind = 0, blind_rc = 0, low_ms, switchover;
 	u8 control3, clkout;
 
 	rtc_answers = 0;
@@ -211,7 +221,7 @@ void siklu_rtc_bring_up(void)
 		printf("RTC: no answer on 0x%02x within %d ms\n",
 				CONFIG_SYS_I2C_RTC_ADDR, RTC_ANSWER_TIMEOUT_MS);
 
-		blind = rtc_blind_resets(&control3);
+		blind = rtc_blind_resets(&control3, &blind_rc);
 		if (blind == 0)
 		{
 			/* Resets the board when it can, so it usually does not return. */
@@ -249,6 +259,12 @@ void siklu_rtc_bring_up(void)
 
 	snprintf(rtc_boot_arg, sizeof(rtc_boot_arg), "rtc_uboot=ctrl3:%02x,blind:%d,resets:%d,low_ms:%d",
 			control3, blind, resets, low_ms);
+	if (blind_rc != 0)
+	{
+		const int len = strlen(rtc_boot_arg);
+
+		snprintf(rtc_boot_arg + len, sizeof(rtc_boot_arg) - len, ",blind_rc:%d", blind_rc);
+	}
 }
 
 /*

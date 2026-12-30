@@ -45,6 +45,7 @@ struct siklu_recovery {
 };
 
 extern int siklu_recovery_attempts(const struct siklu_recovery *r);
+extern int siklu_recovery_resets(const struct siklu_recovery *r);
 extern void siklu_recovery_clear(const struct siklu_recovery *r);
 /* Resets the board, or returns when the limit is reached or the attempt cannot be counted. */
 extern void siklu_recovery_board_reset(const struct siklu_recovery *r);

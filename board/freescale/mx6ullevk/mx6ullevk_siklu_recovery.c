@@ -34,6 +34,12 @@ int siklu_recovery_attempts(const struct siklu_recovery *r)
 	return stored ? simple_strtoul(stored, NULL, 10) : 0;
 }
 
+/* Board resets made for the fault so far. RECOVERY_SPENT marks the end, it is no reset. */
+int siklu_recovery_resets(const struct siklu_recovery *r)
+{
+	return min(siklu_recovery_attempts(r), RECOVERY_MAX_ATTEMPTS);
+}
+
 /*
  * Records and clears the board-reset counter of a device that works. Returns
  * at once when no counter is stored. Otherwise sets last_env to "spent" when
