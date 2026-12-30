@@ -95,26 +95,16 @@
 #define PLL_BUS_IDLE_SETTLE_US		1000
 
 /*
- * Board resets attempted for one unconfigured PLL, counted across boots in the
- * environment: 1 to PLL_RECOVERY_MAX_ATTEMPTS while stage 3 is trying, and
- * PLL_RECOVERY_SPENT once the last of those resets did not help and the boot
- * went on with the PLL unconfigured. The counter is cleared by a burn that
- * reads back as written, so a unit that heals never carries its history
- * forward, and the ladder stops rather than looping when the resets do not
- * help.
+ * The PLL's own board-reset counter. A burn that reads back as written clears
+ * it.
  */
-#define PLL_RECOVERY_ATTEMPTS_ENV	"pll_recovery_attempts"
-#define PLL_RECOVERY_MAX_ATTEMPTS	3
-#define PLL_RECOVERY_SPENT		(PLL_RECOVERY_MAX_ATTEMPTS + 1)
-
-/*
- * What the counter held when the last burn that read back as written cleared
- * it: "1" to "3" when the board reset with that number healed the PLL, "spent"
- * when stage 3 had given up and the unit ran at least one boot with the PLL
- * unconfigured before a later burn succeeded. The next heal overwrites it.
- */
-#define PLL_RECOVERY_LAST_ENV		"pll_recovery_last"
-#define PLL_RECOVERY_LAST_SPENT		"spent"
+static const struct siklu_recovery pll_recovery = {
+	.name = "PLL",
+	.attempts_env = "pll_recovery_attempts",
+	.last_env = "pll_recovery_last",
+	.fault = "the PLL silent or unconfigured",
+	.works = "the burn reads back as written",
+};
 
 
 u8 current_pll_addr = -1;
@@ -971,124 +961,6 @@ static void pll_recover_blind_hard_reset(void)
 }
 
 /*
- * Records and clears the board-reset counter after a burn that read back as
- * written. Returns at once when no counter is stored. Otherwise sets
- * PLL_RECOVERY_LAST_ENV to "spent" when the counter holds PLL_RECOVERY_SPENT
- * or more and to the counter as it reads otherwise, deletes the counter and
- * saves the environment. The counter is deleted even when the record cannot
- * be set, so a lost record never costs the next fault a reset.
- *
- * Example, on the boot after the second reset healed the PLL:
- *   PLL: healed after 2 board resets, kept as pll_recovery_last=2; cleared the recovery attempt counter
- */
-static void pll_recovery_attempts_clear(void)
-{
-	const char *stored = env_get(PLL_RECOVERY_ATTEMPTS_ENV);
-	char last[16];
-	int spent, recorded;
-
-	if (stored == NULL)
-		return;
-
-	spent = simple_strtoul(stored, NULL, 10) >= PLL_RECOVERY_SPENT;
-	strlcpy(last, spent ? PLL_RECOVERY_LAST_SPENT : stored, sizeof(last));
-
-	recorded = env_set(PLL_RECOVERY_LAST_ENV, last) == 0;
-	if (!recorded)
-		printf("Warning: PLL: %s=%s could not be set\n", PLL_RECOVERY_LAST_ENV, last);
-
-	if (env_set(PLL_RECOVERY_ATTEMPTS_ENV, NULL) != 0)
-	{
-		printf("Warning: PLL: %s could not be deleted, the next fault gets fewer board resets\n",
-				PLL_RECOVERY_ATTEMPTS_ENV);
-		return;
-	}
-
-	if (env_save() != 0)
-	{
-		printf("Warning: PLL: the environment could not be saved; %s stays on flash until the next save\n",
-				PLL_RECOVERY_ATTEMPTS_ENV);
-		return;
-	}
-
-	if (spent)
-		printf("PLL: the burn reads back as written again after stage 3 was spent%s%s; cleared the recovery attempt counter\n",
-				recorded ? ", kept as " PLL_RECOVERY_LAST_ENV "=" : "", recorded ? last : "");
-	else
-		printf("PLL: healed after %s board resets%s%s; cleared the recovery attempt counter\n",
-				last, recorded ? ", kept as " PLL_RECOVERY_LAST_ENV "=" : "", recorded ? last : "");
-}
-
-/*
- * Stage 3: reset the whole board through the CPLD, which drops cfg_pll_rst_n
- * along with the rest of register 0x02 and gives the PLL a genuine power-on.
- * This is what S99reboot does in Linux, and a PLL observably comes back from
- * it; the driver's own cpld_unconditional_reset_board() clears cfg_sw_rst only
- * and leaves the PLL running, which is why the whole register goes to zero
- * here.
- *
- * Every path that cannot count the attempt returns instead of resetting. A unit
- * that cannot record how many times it has tried would reset for ever, and an
- * endless reboot is worse than a board running with an unconfigured PLL.
- */
-static void pll_recover_board_reset(void)
-{
-	const char *stored = env_get(PLL_RECOVERY_ATTEMPTS_ENV);
-	ulong attempts = stored ? simple_strtoul(stored, NULL, 10) : 0;
-
-	if (attempts >= PLL_RECOVERY_MAX_ATTEMPTS)
-	{
-		printf("PLL: stage 3 spent, %d board resets in a row left the PLL silent or unconfigured; continuing the boot\n",
-				PLL_RECOVERY_MAX_ATTEMPTS);
-		printf("PLL: clear %s in the environment to let the ladder try again\n",
-				PLL_RECOVERY_ATTEMPTS_ENV);
-
-		/*
-		 * Marks the counter once, so the burn that later reads back as
-		 * written records "spent" rather than the number of the last reset.
-		 */
-		if (attempts == PLL_RECOVERY_MAX_ATTEMPTS &&
-			(env_set_ulong(PLL_RECOVERY_ATTEMPTS_ENV, PLL_RECOVERY_SPENT) != 0 || env_save() != 0))
-			printf("Warning: PLL: %s could not be marked spent\n", PLL_RECOVERY_ATTEMPTS_ENV);
-		return;
-	}
-
-	if (env_set_ulong(PLL_RECOVERY_ATTEMPTS_ENV, attempts + 1) != 0)
-	{
-		printf("PLL: stage 3 skipped, the attempt counter could not be set; continuing the boot\n");
-		return;
-	}
-
-	if (env_save() != 0)
-	{
-		printf("PLL: stage 3 skipped, the attempt counter could not be stored; continuing the boot\n");
-		return;
-	}
-
-	printf("PLL: stage 3, rebooting the board through the CPLD, attempt %lu of %d\n",
-			attempts + 1, PLL_RECOVERY_MAX_ATTEMPTS);
-
-	/*
-	 * siklu_board_hw_reboot() is this tree's production reboot, the one the
-	 * reboot command uses and the one S99reboot mirrors in Linux: it writes the
-	 * LED register and then the reset control register, and keeps writing the
-	 * pair until the board goes down. It does not return.
-	 *
-	 * Writing the reset register once and then carrying on would be worse than
-	 * staying in that loop. Zero in R_CPLD_LOGIC_RESET_CONTROL holds
-	 * cfg_ten_g_rst_n and cfg_mdm_rst_n low along with cfg_pll_rst_n, so a boot
-	 * that continued past the write would reach Linux with the 10G PHY and the
-	 * modem held in reset - a worse unit than the unconfigured PLL this ladder
-	 * exists to repair.
-	 *
-	 * The attempt counter is already stored at this point, so even a board
-	 * whose CPLD never carries the reset out advances its count on every power
-	 * cycle and boots normally once the three attempts are spent.
-	 */
-	siklu_board_hw_reboot();
-}
-
-/*
  * Brings the PLL up at boot, walking the ladder only as far as it has to.
  */
 void siklu_si5344d_pll_bring_up(void)
@@ -1103,13 +975,13 @@ void siklu_si5344d_pll_bring_up(void)
 	if (!pll_addr_is_known())
 	{
 		/* Resets the board when it can, so it usually does not return. */
-		pll_recover_board_reset();
+		siklu_recovery_board_reset(&pll_recovery);
 		return;
 	}
 
 	if (siklu_si5344d_pll_reg_burn() == CMD_RET_SUCCESS)
 	{
-		pll_recovery_attempts_clear();
+		siklu_recovery_clear(&pll_recovery);
 		return;
 	}
 
@@ -1121,7 +993,7 @@ void siklu_si5344d_pll_bring_up(void)
 		return;
 
 	/* Resets the board when it can, so it usually does not return. */
-	pll_recover_board_reset();
+	siklu_recovery_board_reset(&pll_recovery);
 }
 
 

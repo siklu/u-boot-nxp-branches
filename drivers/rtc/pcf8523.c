@@ -41,13 +41,6 @@
 
 #define REG_CONTROL2 0x01
 
-#define REG_CONTROL3 0x02
-#define REG_CONTROL3_PM_BLD (1 << 7) /* battery low detection disabled */
-#define REG_CONTROL3_PM_VDD (1 << 6) /* switch-over disabled */
-#define REG_CONTROL3_PM_DSM (1 << 5) /* direct switching mode */
-#define REG_CONTROL3_PM_MASK 0xe0
-#define REG_CONTROL3_BLF (1 << 2) /* battery low bit, read-only */
-
 #define REG_SECONDS  0x03
 #define REG_SECONDS_OS (1 << 7)
 
@@ -57,8 +50,6 @@
 #define REG_WEEKDAYS 0x07
 #define REG_MONTHS   0x08
 #define REG_YEARS    0x09
-
-#define REG_TMR_CLKOUT_CTRL 0x0f
 
 
 static uchar rtc_read(uchar reg);
@@ -81,17 +72,6 @@ static int pcf8523_select_capacitance(int high)
     else
         value |= REG_CONTROL1_CAP_SEL;
     rtc_write(REG_CONTROL1, value);
-    return err;
-}
-
-static int pcf8523_set_pm(uchar pm)
-{
-    uchar value;
-    int err = 0;
-
-    value = rtc_read(REG_CONTROL3);
-    value = (value & ~REG_CONTROL3_PM_MASK) | (pm<<5);
-    rtc_write(REG_CONTROL3, value);
     return err;
 }
 
@@ -188,9 +168,6 @@ int rtc_set(struct rtc_time *tmp)
     rtc_write( REG_MONTHS, bin2bcd(tmp->tm_mon));
     rtc_write( REG_YEARS, bin2bcd(tmp->tm_year % 100));
 
-    //additional configuration required for right chip mode. same setup configured in linux
-    rtc_write( REG_TMR_CLKOUT_CTRL, 0x38); // disable clock out
-
     // set capacitor value according to board type
 
     pcf8523_select_capacitance(0); // set 7pF
@@ -198,21 +175,6 @@ int rtc_set(struct rtc_time *tmp)
 
     rtc_write( REG_CONTROL2, 0); // disable all alarms
 
-
-#if 0    // do not call the function, instead it set directly full register value + disable interrupts
-    pcf8523_set_pm(5);   //battery switch-over function is enabled in direct switching mode;
-    //battery low detection function is disabled
-#else
-    (void)pcf8523_set_pm; // prevent warning
-	/*
-		30 jan 2018. Value 0b100 required to solve problem with batteries V > 3.5V (overcharged)
-		Write the same value as in CVMX UBOOT. See
-			main_cvmx/sdk_310n/bootloader/u-boot_PCB15x_stage3_SDK310/drivers/rtc/pcf8523.c
-			in http://pax/software/main_cvmx
-	*/
-    rtc_write( REG_CONTROL3, 0x80);
-
-#endif
 
     pcf8523_start_rtc();
     i2c_set_bus_num(old_bus);

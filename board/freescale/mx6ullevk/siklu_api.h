@@ -35,6 +35,25 @@ extern int siklu_si5344d_pll_reg_burn(void);
 extern void siklu_si5344d_pll_bring_up(void);
 extern int siklu_i2c0_force_idle(void);
 
+/* A device whose recovery may reset the board; the counter lives in the environment. */
+struct siklu_recovery {
+	const char *name;		/* prefix of the console lines */
+	const char *attempts_env;	/* board resets in a row, deleted when the device works */
+	const char *last_env;		/* how the last recovery ended */
+	const char *fault;		/* what the resets left behind when they did not help */
+	const char *works;		/* what shows that the device works */
+};
+
+extern int siklu_recovery_attempts(const struct siklu_recovery *r);
+extern int siklu_recovery_resets(const struct siklu_recovery *r);
+extern void siklu_recovery_clear(const struct siklu_recovery *r);
+/* Resets the board, or returns when the limit is reached or the attempt cannot be counted. */
+extern void siklu_recovery_board_reset(const struct siklu_recovery *r);
+
+extern void siklu_rtc_bring_up(void);
+extern void siklu_rtc_decide_switchover(void);
+extern const char *siklu_rtc_boot_arg(void);
+
 extern void get_88x3310_phy_version(u32 *val_version);
 extern void get_TLK10031_version(u32 *val_version);
 extern int get_siklu_cpld_version(u32 spi_mode, u32 *val);
